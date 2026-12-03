@@ -33,6 +33,7 @@ flowchart LR
 * **State-change alerting:** On `UP` ↔ `DOWN` transitions, `cmd/worker` publishes events to Redis (`alerts:uptime`) and optionally dispatches webhook payloads and **Resend** email alerts (`RESEND_API_KEY` + `ALERT_EMAIL_TO`).
 * **SSRF protection:** `internal/ssrf` validates URL schemes/hosts on creation and blocks private, loopback, link-local, and `.internal` IPs **after DNS resolution** (`NewSafeHTTPClient`) before opening a TCP socket.
 * **Explicit SQL without ORMs:** `internal/db` uses `pgx/v5` with an explicitly configured connection pool, embedded migrations (`//go:embed`), and `LATERAL JOIN` queries to compute 24-hour uptime percentages.
+* **Automatic 30-day retention:** `cmd/worker` prunes check history older than 30 days on startup and every 24 hours (`PruneOldChecks`) to keep PostgreSQL storage bounded.
 * **Production hygiene:** OS-signal graceful shutdown, HTTP security headers, constant-time `API_KEY` comparison, and structured JSON logging via `slog`.
 
 ---

@@ -207,3 +207,18 @@ func RecordCheck(ctx context.Context, pool *pgxpool.Pool, c Check) (stateChanged
 
 	return hasPrev && prevUp != c.IsUp, nil
 }
+
+// PruneOldChecks deletes check rows older than retentionDays and returns the number of removed rows.
+func PruneOldChecks(ctx context.Context, pool *pgxpool.Pool, retentionDays int) (int64, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+	tag, err := pool.Exec(ctx, `
+		DELETE FROM checks
+		WHERE checked_at < NOW() - ($1 * INTERVAL '1 day')
+	`, retentionDays)
+	if err != nil {
+		return 0, fmt.Errorf("prune old checks: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}

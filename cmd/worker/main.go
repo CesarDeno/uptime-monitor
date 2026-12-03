@@ -65,7 +65,11 @@ func main() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
+	pruneTicker := time.NewTicker(24 * time.Hour)
+	defer pruneTicker.Stop()
+
 	log.Info("worker started", "concurrency", concurrency)
+	pruneChecks(ctx, log, pool)
 	runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
 
 	for {
@@ -75,12 +79,25 @@ func main() {
 			return
 		case <-ticker.C:
 			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
+		case <-pruneTicker.C:
+			pruneChecks(ctx, log, pool)
 		case _, ok := <-pubsub.Channel():
 			if !ok {
 				return
 			}
 			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
 		}
+	}
+}
+
+func pruneChecks(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool) {
+	deleted, err := db.PruneOldChecks(ctx, pool, 30)
+	if err != nil {
+		log.Error("prune old checks failed", "err", err)
+		return
+	}
+	if deleted > 0 {
+		log.Info("pruned old checks", "deleted", deleted, "retention_days", 30)
 	}
 }
 
