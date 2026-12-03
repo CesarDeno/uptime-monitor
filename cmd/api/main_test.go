@@ -82,3 +82,57 @@ func TestAPIValidationAndAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestDocsRoutes(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := newHandler(log, nil, nil, "secret-key")
+
+	tests := []struct {
+		name         string
+		target       string
+		wantStatus   int
+		wantContains string
+	}{
+		{
+			name:         "root serves scalar html",
+			target:       "/",
+			wantStatus:   http.StatusOK,
+			wantContains: "@scalar/api-reference",
+		},
+		{
+			name:         "openapi yaml served",
+			target:       "/openapi.yaml",
+			wantStatus:   http.StatusOK,
+			wantContains: "openapi: 3.1.0",
+		},
+		{
+			name:       "favicon png served",
+			target:     "/favicon.png",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "unknown path still 404",
+			target:     "/does-not-exist",
+			wantStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantContains != "" && !strings.Contains(rec.Body.String(), tc.wantContains) {
+				t.Fatalf("body missing %q", tc.wantContains)
+			}
+		})
+	}
+}

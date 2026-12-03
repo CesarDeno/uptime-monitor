@@ -1,0 +1,192 @@
+openapi: 3.1.0
+info:
+  title: Uptime Monitor API
+  version: 1.0.0
+  description: >
+    Distributed HTTP availability and latency monitoring service written in Go,
+    backed by PostgreSQL and Redis Pub/Sub with SSRF protection.
+servers:
+  - url: https://status.denogean.dev
+    description: Production (Cloudflare Tunnel)
+  - url: http://127.0.0.1:8090
+    description: Local Docker
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API_KEY configured on the server
+  schemas:
+    Monitor:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: Portfolio
+        url:
+          type: string
+          format: uri
+          example: https://denogean.dev
+        interval_seconds:
+          type: integer
+          example: 60
+        timeout_ms:
+          type: integer
+          example: 5000
+        is_active:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+    MonitorSummary:
+      allOf:
+        - $ref: "#/components/schemas/Monitor"
+        - type: object
+          properties:
+            last_up:
+              type: ["boolean", "null"]
+              example: true
+            last_latency_ms:
+              type: ["integer", "null"]
+              example: 142
+            last_checked_at:
+              type: ["string", "null"]
+              format: date-time
+            uptime_24h_pct:
+              type: number
+              example: 100
+    Check:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 10
+        monitor_id:
+          type: integer
+          example: 1
+        status_code:
+          type: integer
+          example: 200
+        latency_ms:
+          type: integer
+          example: 142
+        is_up:
+          type: boolean
+          example: true
+        error_message:
+          type: string
+        checked_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+paths:
+  /health:
+    get:
+      summary: Health check
+      description: Checks API availability and PostgreSQL connectivity.
+      responses:
+        "200":
+          description: Service is healthy
+        "503":
+          description: Database is unavailable
+  /api/v1/monitors:
+    get:
+      summary: List monitors
+      description: Returns all monitors with latest check status, latency, and 24h uptime percentage.
+      responses:
+        "200":
+          description: List of monitors
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  monitors:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MonitorSummary"
+    post:
+      summary: Create monitor
+      description: Registers a new HTTP(S) monitor. Rejects private, loopback, and local targets.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, url]
+              properties:
+                name:
+                  type: string
+                  example: Denogean Dev
+                url:
+                  type: string
+                  format: uri
+                  example: https://denogean.dev
+                interval_seconds:
+                  type: integer
+                  minimum: 15
+                  default: 60
+                timeout_ms:
+                  type: integer
+                  minimum: 500
+                  maximum: 30000
+                  default: 5000
+      responses:
+        "201":
+          description: Monitor created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Monitor"
+        "400":
+          description: Validation or SSRF error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing or invalid Bearer token
+        "409":
+          description: Monitor URL already exists
+  /api/v1/monitors/{id}/checks:
+    get:
+      summary: List monitor checks
+      description: Returns recent check results for a specific monitor.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Check history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  checks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Check"
+        "400":
+          description: Invalid monitor ID

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -68,8 +69,32 @@ func main() {
 	log.Info("api stopped")
 }
 
+//go:embed scalar.html
+var scalarHTML []byte
+
+//go:embed openapi.yaml
+var openapiYAML []byte
+
+//go:embed favicon.png
+var faviconPNG []byte
+
 func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey string) http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(scalarHTML)
+	})
+
+	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		_, _ = w.Write(openapiYAML)
+	})
+
+	mux.HandleFunc("GET /favicon.png", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(faviconPNG)
+	})
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if pool == nil {

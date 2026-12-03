@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="cmd/api/favicon.png" width="84" alt="Uptime Monitor Logo" />
+</p>
+
 # Uptime Monitor
 
 [![CI](https://github.com/CesarDeno/uptime-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/CesarDeno/uptime-monitor/actions/workflows/ci.yml)
