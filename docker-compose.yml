@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: uptime
+      POSTGRES_PASSWORD: uptime_secret
+      POSTGRES_DB: uptime
+    volumes:
+      - uptime_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uptime -d uptime"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - go-portfolio-net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    networks:
+      - go-portfolio-net
+
+  api:
+    build:
+      context: .
+      args:
+        SERVICE: api
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file: .env
+    ports:
+      # Uses 8090 locally so it never collides with qbittorrent on 8080
+      - "127.0.0.1:8090:8080"
+    networks:
+      - go-portfolio-net
+
+  worker:
+    build:
+      context: .
+      args:
+        SERVICE: worker
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file: .env
+    networks:
+      - go-portfolio-net
+
+  # Uncomment on denogean-server once CLOUDFLARE_TUNNEL_TOKEN is set in .env
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   restart: unless-stopped
+  #   mem_limit: 64m
+  #   command: tunnel --no-autoupdate run
+  #   environment:
+  #     - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+  #   depends_on:
+  #     - api
+  #   networks:
+  #     - go-portfolio-net
+
+volumes:
+  uptime_pg_data:
+
+networks:
+  go-portfolio-net:
+    driver: bridge

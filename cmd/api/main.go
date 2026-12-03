@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/denogean/uptime-monitor/internal/db"
+	"github.com/denogean/uptime-monitor/internal/ssrf"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dsn := envOr("DATABASE_URL", "postgres://uptime:uptime_secret@localhost:5432/uptime?sslmode=disable")
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		log.Error("database connection failed", "err", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	if err := db.Migrate(ctx, pool); err != nil {
+		log.Error("database migration failed", "err", err)
+		os.Exit(1)
+	}
+
+	rdb := redis.NewClient(&redis.Options{Addr: envOr("REDIS_ADDR", "localhost:6379")})
+	defer rdb.Close()
+
+	apiKey := os.Getenv("API_KEY")
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if err := pool.Ping(r.Context()); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("GET /api/v1/monitors", func(w http.ResponseWriter, r *http.Request) {
+		monitors, err := db.ListMonitors(r.Context(), pool)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list monitors")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"monitors": monitors})
+	})
+
+	mux.HandleFunc("POST /api/v1/monitors", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(r, apiKey) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
+		var req struct {
+			Name            string `json:"name"`
+			URL             string `json:"url"`
+			IntervalSeconds int    `json:"interval_seconds"`
+			TimeoutMS       int    `json:"timeout_ms"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+
+		req.Name = strings.TrimSpace(req.Name)
+		if req.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		parsedURL, err := ssrf.ValidateURL(req.URL)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.IntervalSeconds == 0 {
+			req.IntervalSeconds = 60
+		}
+		if req.IntervalSeconds < 15 {
+			writeError(w, http.StatusBadRequest, "interval_seconds must be >= 15")
+			return
+		}
+		if req.TimeoutMS == 0 {
+			req.TimeoutMS = 5000
+		}
+		if req.TimeoutMS < 500 || req.TimeoutMS > 30000 {
+			writeError(w, http.StatusBadRequest, "timeout_ms must be between 500 and 30000")
+			return
+		}
+
+		m, err := db.CreateMonitor(r.Context(), pool, req.Name, parsedURL.String(), req.IntervalSeconds, req.TimeoutMS)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeError(w, http.StatusConflict, "monitor url already exists")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to create monitor")
+			return
+		}
+
+		_ = rdb.Publish(r.Context(), "monitors:events", strconv.FormatInt(m.ID, 10)).Err()
+		writeJSON(w, http.StatusCreated, m)
+	})
+
+	mux.HandleFunc("GET /api/v1/monitors/{id}/checks", func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil || id <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid monitor id")
+			return
+		}
+		limit := 50
+		if qLimit := r.URL.Query().Get("limit"); qLimit != "" {
+			if n, err := strconv.Atoi(qLimit); err == nil && n > 0 && n <= 100 {
+				limit = n
+			}
+		}
+
+		checks, err := db.ListChecks(r.Context(), pool, id, limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list checks")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"checks": checks})
+	})
+
+	srv := &http.Server{
+		Addr:              ":" + envOr("API_PORT", "8080"),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		log.Info("api listening", "addr", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("api server error", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+	log.Info("api stopped")
+}
+
+func authorized(r *http.Request, apiKey string) bool {
+	if apiKey == "" {
+		return false
+	}
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) == 1
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
