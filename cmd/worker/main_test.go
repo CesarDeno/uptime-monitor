@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +69,55 @@ func TestCheckURL(t *testing.T) {
 			}
 			if got.StatusCode != tc.wantStatus {
 				t.Fatalf("StatusCode = %d, want %d", got.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestSendResendEmail(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		statusCode int
+		wantErr    bool
+	}{
+		{name: "200 OK succeeds", statusCode: http.StatusOK, wantErr: false},
+		{name: "401 Unauthorized fails", statusCode: http.StatusUnauthorized, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotAuth string
+			var gotBody map[string]any
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAuth = r.Header.Get("Authorization")
+				_ = json.NewDecoder(r.Body).Decode(&gotBody)
+				w.WriteHeader(tc.statusCode)
+			}))
+			defer srv.Close()
+
+			err := sendResendEmail(context.Background(), srv.Client(), resendConfig{
+				apiKey:   "re_test_123",
+				from:     "Uptime Monitor <alerts@denogean.dev>",
+				to:       "owner@denogean.dev",
+				endpoint: srv.URL,
+			}, db.Monitor{ID: 1, Name: "Wishlist App", URL: "https://wishlist.denogean.dev/"}, "DOWN", db.Check{
+				StatusCode:   503,
+				LatencyMS:    120,
+				ErrorMessage: "service unavailable",
+			})
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if gotAuth != "Bearer re_test_123" {
+				t.Fatalf("Authorization = %q, want Bearer re_test_123", gotAuth)
+			}
+			if subj, _ := gotBody["subject"].(string); !strings.Contains(subj, "[DOWN] Wishlist App") {
+				t.Fatalf("subject = %q, want [DOWN] Wishlist App", subj)
 			}
 		})
 	}

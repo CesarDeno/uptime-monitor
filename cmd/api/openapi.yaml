@@ -7,6 +7,7 @@ info:
 
     ### Architecture Highlights
     * **Two-service design:** `cmd/api` (REST API) + `cmd/worker` (concurrent `errgroup` probe pool).
+    * **Alerting:** publishes `UP` / `DOWN` state-change events to Redis Pub/Sub (`alerts:uptime`), optional webhooks, and **Resend** email notifications.
     * **SSRF defense-in-depth:** validates URL schemes/hosts on creation and blocks private/loopback IPs **after DNS resolution** before opening a TCP socket.
     * **Public vs. protected routes:** all `GET` endpoints are public for live inspection; `POST /api/v1/monitors` requires `Authorization: Bearer <API_KEY>`.
 

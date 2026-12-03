@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,6 +51,12 @@ func main() {
 		concurrency = n
 	}
 	webhookURL := os.Getenv("ALERT_WEBHOOK_URL")
+	emailCfg := resendConfig{
+		apiKey:   os.Getenv("RESEND_API_KEY"),
+		from:     envOr("ALERT_EMAIL_FROM", "Uptime Monitor <onboarding@resend.dev>"),
+		to:       os.Getenv("ALERT_EMAIL_TO"),
+		endpoint: "https://api.resend.com/emails",
+	}
 	client := ssrf.NewSafeHTTPClient()
 
 	pubsub := rdb.Subscribe(ctx, "monitors:events")
@@ -58,7 +66,7 @@ func main() {
 	defer ticker.Stop()
 
 	log.Info("worker started", "concurrency", concurrency)
-	runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL)
+	runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
 
 	for {
 		select {
@@ -66,17 +74,24 @@ func main() {
 			log.Info("worker stopping")
 			return
 		case <-ticker.C:
-			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL)
+			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
 		case _, ok := <-pubsub.Channel():
 			if !ok {
 				return
 			}
-			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL)
+			runBatch(ctx, log, pool, rdb, client, concurrency, webhookURL, emailCfg)
 		}
 	}
 }
 
-func runBatch(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, client *http.Client, concurrency int, webhookURL string) {
+type resendConfig struct {
+	apiKey   string
+	from     string
+	to       string
+	endpoint string
+}
+
+func runBatch(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, client *http.Client, concurrency int, webhookURL string, emailCfg resendConfig) {
 	monitors, err := db.DueMonitors(ctx, pool)
 	if err != nil {
 		log.Error("fetch due monitors failed", "err", err)
@@ -95,14 +110,14 @@ func runBatch(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *re
 			if ctx.Err() != nil {
 				return nil
 			}
-			probeOne(ctx, log, pool, rdb, client, m, webhookURL)
+			probeOne(ctx, log, pool, rdb, client, m, webhookURL, emailCfg)
 			return nil
 		})
 	}
 	_ = g.Wait()
 }
 
-func probeOne(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, client *http.Client, m db.Monitor, webhookURL string) {
+func probeOne(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, client *http.Client, m db.Monitor, webhookURL string, emailCfg resendConfig) {
 	check := checkURL(ctx, client, m)
 
 	changed, err := db.RecordCheck(ctx, pool, check)
@@ -141,6 +156,57 @@ func probeOne(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *re
 	if webhookURL != "" {
 		sendWebhook(ctx, log, client, webhookURL, payload)
 	}
+	if emailCfg.apiKey != "" && emailCfg.to != "" {
+		if err := sendResendEmail(ctx, client, emailCfg, m, status, check); err != nil {
+			log.Warn("send resend email failed", "monitor_id", m.ID, "err", err)
+		}
+	}
+}
+
+func sendResendEmail(ctx context.Context, client *http.Client, cfg resendConfig, m db.Monitor, status string, check db.Check) error {
+	eCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	subject := fmt.Sprintf("[%s] %s — Uptime Monitor", status, m.Name)
+	bodyHTML := fmt.Sprintf(
+		"<p><strong>%s</strong> is now <strong>%s</strong>.</p><ul><li>URL: %s</li><li>Status code: %d</li><li>Latency: %d ms</li></ul>",
+		html.EscapeString(m.Name),
+		html.EscapeString(status),
+		html.EscapeString(m.URL),
+		check.StatusCode,
+		check.LatencyMS,
+	)
+	if check.ErrorMessage != "" {
+		bodyHTML += fmt.Sprintf("<p>Error: <code>%s</code></p>", html.EscapeString(check.ErrorMessage))
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"from":    cfg.from,
+		"to":      []string{cfg.to},
+		"subject": subject,
+		"html":    bodyHTML,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal email: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(eCtx, http.MethodPost, cfg.endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("build email request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send email request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("resend api returned status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func checkURL(ctx context.Context, client *http.Client, m db.Monitor) db.Check {
