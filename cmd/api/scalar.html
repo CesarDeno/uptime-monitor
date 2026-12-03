@@ -5,9 +5,43 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Uptime Monitor — API Reference</title>
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <style>
+      :root {
+        --scalar-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        --scalar-font-code: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .dark-mode {
+        --scalar-color-1: #f8fafc;
+        --scalar-color-2: #cbd5e1;
+        --scalar-color-3: #94a3b8;
+        --scalar-color-accent: #00add8;
+        --scalar-background-1: #0b1120;
+        --scalar-background-2: #0f172a;
+        --scalar-background-3: #1e293b;
+        --scalar-background-accent: rgba(0, 173, 216, 0.14);
+        --scalar-border-color: rgba(148, 163, 184, 0.16);
+        --scalar-color-green: #10b981;
+        --scalar-color-blue: #00add8;
+      }
+    </style>
   </head>
   <body>
-    <script id="api-reference" data-url="/openapi.yaml"></script>
+    <script
+      id="api-reference"
+      data-url="/openapi.yaml"
+      data-configuration='{
+        "theme": "default",
+        "darkMode": true,
+        "forceDarkModeState": "dark",
+        "defaultHttpClient": {
+          "targetKey": "go",
+          "clientKey": "native"
+        },
+        "metaData": {
+          "title": "Uptime Monitor — API Reference"
+        }
+      }'
+    ></script>
     <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
   </body>
 </html>

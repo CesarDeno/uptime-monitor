@@ -2,14 +2,30 @@ openapi: 3.1.0
 info:
   title: Uptime Monitor API
   version: 1.0.0
-  description: >
-    Distributed HTTP availability and latency monitoring service written in Go,
-    backed by PostgreSQL and Redis Pub/Sub with SSRF protection.
+  description: |
+    Distributed HTTP availability and latency monitoring service written in **Go**, backed by **PostgreSQL 16** and **Redis 7 Pub/Sub**.
+
+    ### Architecture Highlights
+    * **Two-service design:** `cmd/api` (REST API) + `cmd/worker` (concurrent `errgroup` probe pool).
+    * **SSRF defense-in-depth:** validates URL schemes/hosts on creation and blocks private/loopback IPs **after DNS resolution** before opening a TCP socket.
+    * **Public vs. protected routes:** all `GET` endpoints are public for live inspection; `POST /api/v1/monitors` requires `Authorization: Bearer <API_KEY>`.
+
+    [Source code on GitHub](https://github.com/CesarDeno/uptime-monitor)
+  contact:
+    name: Cesar Denogean
+    url: https://github.com/CesarDeno/uptime-monitor
 servers:
   - url: https://status.denogean.dev
     description: Production (Cloudflare Tunnel)
   - url: http://127.0.0.1:8090
     description: Local Docker
+tags:
+  - name: System
+    description: Service health and database connectivity
+  - name: Monitors
+    description: Register and list monitored HTTP(S) endpoints
+  - name: Checks
+    description: Historical latency and availability probe results
 components:
   securitySchemes:
     bearerAuth:
@@ -25,11 +41,11 @@ components:
           example: 1
         name:
           type: string
-          example: Portfolio
+          example: Wishlist App
         url:
           type: string
           format: uri
-          example: https://denogean.dev
+          example: https://wishlist.denogean.dev/
         interval_seconds:
           type: integer
           example: 60
@@ -42,6 +58,7 @@ components:
         created_at:
           type: string
           format: date-time
+          example: "2026-12-03T05:00:00Z"
     MonitorSummary:
       allOf:
         - $ref: "#/components/schemas/Monitor"
@@ -52,10 +69,11 @@ components:
               example: true
             last_latency_ms:
               type: ["integer", "null"]
-              example: 142
+              example: 118
             last_checked_at:
               type: ["string", "null"]
               format: date-time
+              example: "2026-12-03T05:01:00Z"
             uptime_24h_pct:
               type: number
               example: 100
@@ -64,7 +82,7 @@ components:
       properties:
         id:
           type: integer
-          example: 10
+          example: 42
         monitor_id:
           type: integer
           example: 1
@@ -73,32 +91,45 @@ components:
           example: 200
         latency_ms:
           type: integer
-          example: 142
+          example: 118
         is_up:
           type: boolean
           example: true
         error_message:
           type: string
+          example: ""
         checked_at:
           type: string
           format: date-time
+          example: "2026-12-03T05:01:00Z"
     Error:
       type: object
       properties:
         error:
           type: string
+          example: unauthorized
 paths:
   /health:
     get:
+      tags: [System]
       summary: Health check
       description: Checks API availability and PostgreSQL connectivity.
       responses:
         "200":
           description: Service is healthy
+          content:
+            application/json:
+              example:
+                status: ok
         "503":
           description: Database is unavailable
+          content:
+            application/json:
+              example:
+                status: unhealthy
   /api/v1/monitors:
     get:
+      tags: [Monitors]
       summary: List monitors
       description: Returns all monitors with latest check status, latency, and 24h uptime percentage.
       responses:
@@ -113,7 +144,21 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/MonitorSummary"
+              example:
+                monitors:
+                  - id: 1
+                    name: Wishlist App
+                    url: https://wishlist.denogean.dev/
+                    interval_seconds: 60
+                    timeout_ms: 5000
+                    is_active: true
+                    created_at: "2026-12-03T05:00:00Z"
+                    last_up: true
+                    last_latency_ms: 118
+                    last_checked_at: "2026-12-03T05:01:00Z"
+                    uptime_24h_pct: 100
     post:
+      tags: [Monitors]
       summary: Create monitor
       description: Registers a new HTTP(S) monitor. Rejects private, loopback, and local targets.
       security:
@@ -128,11 +173,11 @@ paths:
               properties:
                 name:
                   type: string
-                  example: Denogean Dev
+                  example: Wishlist App
                 url:
                   type: string
                   format: uri
-                  example: https://denogean.dev
+                  example: https://wishlist.denogean.dev/
                 interval_seconds:
                   type: integer
                   minimum: 15
@@ -155,12 +200,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+              example:
+                error: private or local target is not allowed
         "401":
           description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: unauthorized
         "409":
           description: Monitor URL already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: monitor url already exists
   /api/v1/monitors/{id}/checks:
     get:
+      tags: [Checks]
       summary: List monitor checks
       description: Returns recent check results for a specific monitor.
       parameters:
@@ -169,6 +229,7 @@ paths:
           required: true
           schema:
             type: integer
+            example: 1
         - name: limit
           in: query
           schema:
@@ -188,5 +249,19 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/Check"
+              example:
+                checks:
+                  - id: 42
+                    monitor_id: 1
+                    status_code: 200
+                    latency_ms: 118
+                    is_up: true
+                    checked_at: "2026-12-03T05:01:00Z"
         "400":
           description: Invalid monitor ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: invalid monitor id
