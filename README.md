@@ -1,35 +1,111 @@
-# Uptime Monitor (Go)
+# Uptime Monitor
 
-Servicio distribuido de monitoreo de disponibilidad y latencia HTTP en Go, compuesto por una API REST (`cmd/api`) y un worker concurrente (`cmd/worker`), respaldado por PostgreSQL y Redis Pub/Sub.
+![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?style=flat&logo=go&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat&logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat&logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat&logo=docker&logoColor=white)
 
-## Arquitectura
+Distributed HTTP availability and latency monitoring service written in **Go**, built with a two-service architecture (`api` + `worker`), PostgreSQL, Redis Pub/Sub, and SSRF protection.
 
-* **`cmd/api`**: API REST en `net/http` (Go 1.23) con validación anti-SSRF, autenticación por Bearer Token para mutaciones y graceful shutdown.
-* **`cmd/worker`**: Pool de goroutines con `context.WithTimeout` que ejecuta health-checks periódicos, persiste resultados en PostgreSQL y publica cambios de estado (`UP`/`DOWN`) en Redis (`alerts:uptime`) y webhook opcional.
-* **`internal/db`**: Pool `pgx/v5`, migraciones embebidas (`//go:embed`) y consultas agregadas de uptime en las últimas 24 h.
-* **`internal/ssrf`**: Bloqueo de IPs privadas, loopback y dominios `.local`/`.internal`.
+---
 
-## Ejecución rápida con Docker
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["Client / Cloudflare Tunnel"] -->|HTTPS / REST| API["cmd/api (net/http)"]
+    API -->|Read & write| PG[("PostgreSQL 16")]
+    API -->|Publish monitors:events| Redis[("Redis 7 Pub/Sub")]
+    Redis -->|Wake up worker| Worker["cmd/worker (errgroup pool)"]
+    PG -->|Due monitors| Worker
+    Worker -->|Store checks| PG
+    Worker -->|HTTP GET via NewSafeHTTPClient| Targets["External Endpoints"]
+    Worker -->|Publish alerts:uptime / Webhook| Alerts["UP / DOWN Alerts"]
+```
+
+### Key Technical Decisions
+* **Bounded concurrency:** `cmd/worker` uses `errgroup.Group` with `SetLimit(concurrency)` and per-check `context.WithTimeout` to prevent goroutine leaks and network saturation.
+* **SSRF protection:** `internal/ssrf` validates URL schemes/hosts on creation and blocks private, loopback, link-local, and `.internal` IPs **after DNS resolution** (`NewSafeHTTPClient`) before opening a TCP socket.
+* **Explicit SQL without ORMs:** `internal/db` uses `pgx/v5` with an explicitly configured connection pool, embedded migrations (`//go:embed`), and `LATERAL JOIN` queries to compute 24-hour uptime percentages.
+* **Production hygiene:** OS-signal graceful shutdown, HTTP security headers, constant-time `API_KEY` comparison, and structured JSON logging via `slog`.
+
+---
+
+## Project Structure
+
+```text
+uptime-monitor/
+├── cmd/
+│   ├── api/            # REST API, security headers, and request logging
+│   └── worker/         # Concurrent health-check worker and alert publisher
+├── internal/
+│   ├── db/             # pgx/v5 pool, SQL queries, and state-change tracking
+│   └── ssrf/           # URL validation and DNS-safe HTTP DialContext
+├── migrations/         # Embedded SQL schema
+├── .github/workflows/  # CI running go vet and go test -race
+├── Dockerfile          # Multi-stage build for api and worker
+└── docker-compose.yml  # Isolated stack (Postgres, Redis, API, Worker, Cloudflared)
+```
+
+---
+
+## Quick Start (Docker)
 
 ```bash
 cp .env.example .env
-# Edita API_KEY en .env
+# Set a strong API_KEY in .env
 docker compose up -d --build
 ```
 
-La API quedará disponible en `http://127.0.0.1:8090`.
+The API will listen locally on `http://127.0.0.1:8090`.
 
-## Endpoints
+---
 
-* `GET /health` — Estado de la API y conexión a PostgreSQL.
-* `GET /api/v1/monitors` — Lista monitores con último estado, latencia y `% uptime` (24 h).
-* `POST /api/v1/monitors` — Crea un monitor (requiere `Authorization: Bearer <API_KEY>`).
+## API Endpoints
 
+| Method | Path | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Public | Service health and PostgreSQL ping |
+| `GET` | `/api/v1/monitors` | Public | List monitors with latest status, latency, and 24h uptime `%` |
+| `POST` | `/api/v1/monitors` | Bearer `API_KEY` | Register a new monitor (minimum interval `15s`) |
+| `GET` | `/api/v1/monitors/{id}/checks` | Public | Recent check history (`?limit=50`, max `100`) |
+
+### Usage Examples
+
+**Create a monitor:**
 ```bash
 curl -X POST http://127.0.0.1:8090/api/v1/monitors \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Mi Sitio","url":"https://example.com","interval_seconds":60}'
+  -d '{"name":"My Site","url":"https://example.com","interval_seconds":60,"timeout_ms":5000}'
 ```
 
-* `GET /api/v1/monitors/{id}/checks?limit=50` — Historial de checks de un monitor.
+**Fetch current status (`GET /api/v1/monitors`):**
+```json
+{
+  "monitors": [
+    {
+      "id": 1,
+      "name": "My Site",
+      "url": "https://example.com",
+      "interval_seconds": 60,
+      "timeout_ms": 5000,
+      "is_active": true,
+      "created_at": "2026-12-03T04:00:00Z",
+      "last_up": true,
+      "last_latency_ms": 142,
+      "last_checked_at": "2026-12-03T04:01:00Z",
+      "uptime_24h_pct": 100
+    }
+  ]
+}
+```
+
+---
+
+## Local Tests
+
+```bash
+go vet ./...
+go test -v ./...
+```
