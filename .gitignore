@@ -20,6 +20,7 @@ go.work.sum
 
 # Local agent skills & tooling
 .agents/
+skills-lock.json
 
 # IDE & OS
 .vscode/
