@@ -2,12 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"os"
 	"os/signal"
 	"strconv"
@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/denogean/uptime-monitor/internal/auth"
 	"github.com/denogean/uptime-monitor/internal/db"
 	"github.com/denogean/uptime-monitor/internal/ssrf"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,10 +23,24 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const tokenTTL = 24 * time.Hour
+
+//go:embed scalar.html
+var scalarHTML []byte
+
+//go:embed openapi.yaml
+var openapiYAML []byte
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	jwtSecret := []byte(os.Getenv("JWT_SECRET"))
+	if len(jwtSecret) < 32 {
+		log.Error("JWT_SECRET must be at least 32 characters")
+		os.Exit(1)
+	}
 
 	initCtx, initCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer initCancel()
@@ -48,7 +63,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + envOr("API_PORT", "8080"),
-		Handler:           newHandler(log, pool, rdb, os.Getenv("API_KEY")),
+		Handler:           newHandler(log, pool, rdb, jwtSecret),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -69,17 +84,9 @@ func main() {
 	log.Info("api stopped")
 }
 
-//go:embed scalar.html
-var scalarHTML []byte
-
-//go:embed openapi.yaml
-var openapiYAML []byte
-
-//go:embed favicon.png
-var faviconPNG []byte
-
-func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey string) http.Handler {
+func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, jwtSecret []byte) http.Handler {
 	mux := http.NewServeMux()
+	authLimiter := auth.NewRateLimiter(10, time.Minute)
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -109,8 +116,120 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	mux.HandleFunc("POST /api/v1/auth/register", func(w http.ResponseWriter, r *http.Request) {
+		if !authLimiter.Allow(auth.ClientIP(r)) {
+			writeError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+
+		var req struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+
+		email, ok := normalizeEmail(req.Email)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "valid email is required")
+			return
+		}
+		if len(req.Password) < 8 || len(req.Password) > 72 {
+			writeError(w, http.StatusBadRequest, "password must be between 8 and 72 characters")
+			return
+		}
+
+		hash, err := auth.HashPassword(req.Password)
+		if err != nil {
+			log.Error("hash password failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to create user")
+			return
+		}
+
+		u, err := db.CreateUser(r.Context(), pool, email, hash)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeError(w, http.StatusConflict, "email already registered")
+				return
+			}
+			log.Error("create user failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to create user")
+			return
+		}
+
+		token, err := auth.IssueToken(jwtSecret, u.ID, u.Email, tokenTTL)
+		if err != nil {
+			log.Error("issue token failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to issue token")
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"user":       u,
+			"token":      token,
+			"expires_in": int(tokenTTL.Seconds()),
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		if !authLimiter.Allow(auth.ClientIP(r)) {
+			writeError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+
+		var req struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+
+		email, ok := normalizeEmail(req.Email)
+		if !ok || req.Password == "" {
+			writeError(w, http.StatusBadRequest, "email and password are required")
+			return
+		}
+
+		u, err := db.GetUserByEmail(r.Context(), pool, email)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusUnauthorized, "invalid credentials")
+				return
+			}
+			log.Error("get user failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "login failed")
+			return
+		}
+		if !auth.CheckPassword(u.PasswordHash, req.Password) {
+			writeError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+
+		token, err := auth.IssueToken(jwtSecret, u.ID, u.Email, tokenTTL)
+		if err != nil {
+			log.Error("issue token failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to issue token")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user":       u,
+			"token":      token,
+			"expires_in": int(tokenTTL.Seconds()),
+		})
+	})
+
 	mux.HandleFunc("GET /api/v1/monitors", func(w http.ResponseWriter, r *http.Request) {
-		monitors, err := db.ListMonitors(r.Context(), pool)
+		userID, ok := optionalUserID(r, jwtSecret)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+
+		monitors, err := db.ListMonitors(r.Context(), pool, userID)
 		if err != nil {
 			log.Error("list monitors failed", "err", err)
 			writeError(w, http.StatusInternalServerError, "failed to list monitors")
@@ -120,7 +239,8 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 	})
 
 	mux.HandleFunc("POST /api/v1/monitors", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(r, apiKey) {
+		claims, ok := requireClaims(r, jwtSecret)
+		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -149,8 +269,8 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 		if req.IntervalSeconds == 0 {
 			req.IntervalSeconds = 60
 		}
-		if req.IntervalSeconds < 15 {
-			writeError(w, http.StatusBadRequest, "interval_seconds must be >= 15")
+		if req.IntervalSeconds < 60 {
+			writeError(w, http.StatusBadRequest, "interval_seconds must be >= 60")
 			return
 		}
 		if req.TimeoutMS == 0 {
@@ -161,8 +281,12 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 			return
 		}
 
-		m, err := db.CreateMonitor(r.Context(), pool, req.Name, parsedURL.String(), req.IntervalSeconds, req.TimeoutMS)
+		m, err := db.CreateMonitor(r.Context(), pool, claims.UserID, req.Name, parsedURL.String(), req.IntervalSeconds, req.TimeoutMS)
 		if err != nil {
+			if errors.Is(err, db.ErrMonitorLimitReached) {
+				writeError(w, http.StatusForbidden, "monitor limit reached (max 5 per user)")
+				return
+			}
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 				writeError(w, http.StatusConflict, "monitor url already exists")
@@ -181,7 +305,36 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 		writeJSON(w, http.StatusCreated, m)
 	})
 
+	mux.HandleFunc("DELETE /api/v1/monitors/{id}", func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := requireClaims(r, jwtSecret)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil || id <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid monitor id")
+			return
+		}
+
+		if err := db.DeleteMonitor(r.Context(), pool, id, claims.UserID); err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "monitor not found")
+				return
+			}
+			log.Error("delete monitor failed", "monitor_id", id, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to delete monitor")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("GET /api/v1/monitors/{id}/checks", func(w http.ResponseWriter, r *http.Request) {
+		userID, ok := optionalUserID(r, jwtSecret)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err != nil || id <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid monitor id")
@@ -194,8 +347,12 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 			}
 		}
 
-		checks, err := db.ListChecks(r.Context(), pool, id, limit)
+		checks, err := db.ListChecks(r.Context(), pool, id, userID, limit)
 		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "monitor not found")
+				return
+			}
 			log.Error("list checks failed", "monitor_id", id, "err", err)
 			writeError(w, http.StatusInternalServerError, "failed to list checks")
 			return
@@ -205,6 +362,45 @@ func newHandler(log *slog.Logger, pool *pgxpool.Pool, rdb *redis.Client, apiKey 
 
 	return withMiddleware(log, mux)
 }
+
+func normalizeEmail(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", false
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil || addr.Address != trimmed || !strings.Contains(addr.Address, ".") {
+		return "", false
+	}
+	return addr.Address, true
+}
+
+func requireClaims(r *http.Request, jwtSecret []byte) (auth.Claims, bool) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || token == "" {
+		return auth.Claims{}, false
+	}
+	claims, err := auth.VerifyToken(jwtSecret, token)
+	if err != nil {
+		return auth.Claims{}, false
+	}
+	return claims, true
+}
+
+func optionalUserID(r *http.Request, jwtSecret []byte) (*int64, bool) {
+	header := r.Header.Get("Authorization")
+	if header == "" {
+		return nil, true
+	}
+	claims, ok := requireClaims(r, jwtSecret)
+	if !ok {
+		return nil, false
+	}
+	return &claims.UserID, true
+}
+
+//go:embed favicon.png
+var faviconPNG []byte
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -233,17 +429,6 @@ func withMiddleware(log *slog.Logger, next http.Handler) http.Handler {
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 	})
-}
-
-func authorized(r *http.Request, apiKey string) bool {
-	if apiKey == "" {
-		return false
-	}
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

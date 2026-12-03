@@ -173,8 +173,14 @@ func probeOne(ctx context.Context, log *slog.Logger, pool *pgxpool.Pool, rdb *re
 	if webhookURL != "" {
 		sendWebhook(ctx, log, client, webhookURL, payload)
 	}
-	if emailCfg.apiKey != "" && emailCfg.to != "" {
-		if err := sendResendEmail(ctx, client, emailCfg, m, status, check); err != nil {
+	recipient := m.OwnerEmail
+	if recipient == "" {
+		recipient = emailCfg.to
+	}
+	if emailCfg.apiKey != "" && recipient != "" {
+		cfg := emailCfg
+		cfg.to = recipient
+		if err := sendResendEmail(ctx, client, cfg, m, status, check); err != nil {
 			log.Warn("send resend email failed", "monitor_id", m.ID, "err", err)
 		}
 	}

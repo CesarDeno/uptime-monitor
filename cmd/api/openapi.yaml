@@ -1,15 +1,15 @@
 openapi: 3.1.0
 info:
   title: Uptime Monitor API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Distributed HTTP availability and latency monitoring service written in **Go**, backed by **PostgreSQL 16** and **Redis 7 Pub/Sub**.
 
     ### Architecture Highlights
-    * **Two-service design:** `cmd/api` (REST API) + `cmd/worker` (concurrent `errgroup` probe pool).
-    * **Alerting:** publishes `UP` / `DOWN` state-change events to Redis Pub/Sub (`alerts:uptime`), optional webhooks, and **Resend** email notifications.
+    * **Multi-user ownership:** register with your email, log in for a 24h HS256 JWT, and manage up to 5 private monitors whose **Resend** alerts go exclusively to your email.
+    * **Two-service design:** `cmd/api` (REST API) + `cmd/worker` (concurrent `errgroup` probe pool + 30-day check retention).
     * **SSRF defense-in-depth:** validates URL schemes/hosts on creation and blocks private/loopback IPs **after DNS resolution** before opening a TCP socket.
-    * **Public vs. protected routes:** all `GET` endpoints are public for live inspection; `POST /api/v1/monitors` requires `Authorization: Bearer <API_KEY>`.
+    * **Public vs. private access:** unauthenticated `GET` requests return public demo monitors; authenticated requests return only your own monitors.
 
     [Source code on GitHub](https://github.com/CesarDeno/uptime-monitor)
   contact:
@@ -23,8 +23,10 @@ servers:
 tags:
   - name: System
     description: Service health and database connectivity
+  - name: Auth
+    description: User registration and JWT login (rate-limited)
   - name: Monitors
-    description: Register and list monitored HTTP(S) endpoints
+    description: Register, list, and delete monitored HTTP(S) endpoints
   - name: Checks
     description: Historical latency and availability probe results
 components:
@@ -32,14 +34,46 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      description: API_KEY configured on the server
+      bearerFormat: JWT
+      description: 24-hour HS256 JWT returned by /api/v1/auth/register or /api/v1/auth/login
   schemas:
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        email:
+          type: string
+          format: email
+          example: dev@example.com
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-03T05:00:00Z"
+    AuthResponse:
+      type: object
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        expires_in:
+          type: integer
+          example: 86400
     Monitor:
       type: object
       properties:
         id:
           type: integer
           example: 1
+        user_id:
+          type: ["integer", "null"]
+          example: 1
+        is_public:
+          type: boolean
+          example: false
         name:
           type: string
           example: Wishlist App
@@ -128,11 +162,84 @@ paths:
             application/json:
               example:
                 status: unhealthy
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register user
+      description: Creates a new user account and returns a 24h JWT. Rate-limited to 10 requests/minute per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: dev@example.com
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 72
+                  example: strong-password-123
+      responses:
+        "201":
+          description: User registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Email already registered
+        "429":
+          description: Rate limit exceeded
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Login
+      description: Authenticates with email and password and returns a 24h JWT. Rate-limited to 10 requests/minute per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: dev@example.com
+                password:
+                  type: string
+                  example: strong-password-123
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Rate limit exceeded
   /api/v1/monitors:
     get:
       tags: [Monitors]
       summary: List monitors
-      description: Returns all monitors with latest check status, latency, and 24h uptime percentage.
+      description: Without a Bearer JWT, returns public demo monitors. With a Bearer JWT, returns only monitors owned by the authenticated user.
+      security:
+        - {}
+        - bearerAuth: []
       responses:
         "200":
           description: List of monitors
@@ -145,23 +252,12 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/MonitorSummary"
-              example:
-                monitors:
-                  - id: 1
-                    name: Wishlist App
-                    url: https://wishlist.denogean.dev/
-                    interval_seconds: 60
-                    timeout_ms: 5000
-                    is_active: true
-                    created_at: "2026-12-03T05:00:00Z"
-                    last_up: true
-                    last_latency_ms: 118
-                    last_checked_at: "2026-12-03T05:01:00Z"
-                    uptime_24h_pct: 100
+        "401":
+          description: Malformed or expired Bearer JWT
     post:
       tags: [Monitors]
       summary: Create monitor
-      description: Registers a new HTTP(S) monitor. Rejects private, loopback, and local targets.
+      description: Registers a private HTTP(S) monitor owned by the authenticated user (max 5 monitors per user, min interval 60s). Alerts go to the user's registered email.
       security:
         - bearerAuth: []
       requestBody:
@@ -174,14 +270,14 @@ paths:
               properties:
                 name:
                   type: string
-                  example: Wishlist App
+                  example: My Service
                 url:
                   type: string
                   format: uri
-                  example: https://wishlist.denogean.dev/
+                  example: https://example.com
                 interval_seconds:
                   type: integer
-                  minimum: 15
+                  minimum: 60
                   default: 60
                 timeout_ms:
                   type: integer
@@ -197,33 +293,41 @@ paths:
                 $ref: "#/components/schemas/Monitor"
         "400":
           description: Validation or SSRF error
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                error: private or local target is not allowed
         "401":
-          description: Missing or invalid Bearer token
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                error: unauthorized
+          description: Missing or invalid Bearer JWT
+        "403":
+          description: Monitor quota reached (max 5 per user)
         "409":
           description: Monitor URL already exists
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                error: monitor url already exists
+  /api/v1/monitors/{id}:
+    delete:
+      tags: [Monitors]
+      summary: Delete monitor
+      description: Deletes a monitor owned by the authenticated user.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            example: 1
+      responses:
+        "204":
+          description: Monitor deleted
+        "401":
+          description: Missing or invalid Bearer JWT
+        "404":
+          description: Monitor not found or not owned by user
   /api/v1/monitors/{id}/checks:
     get:
       tags: [Checks]
       summary: List monitor checks
-      description: Returns recent check results for a specific monitor.
+      description: Returns recent check results for a public monitor or a private monitor owned by the authenticated user.
+      security:
+        - {}
+        - bearerAuth: []
       parameters:
         - name: id
           in: path
@@ -250,19 +354,9 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/Check"
-              example:
-                checks:
-                  - id: 42
-                    monitor_id: 1
-                    status_code: 200
-                    latency_ms: 118
-                    is_up: true
-                    checked_at: "2026-12-03T05:01:00Z"
         "400":
           description: Invalid monitor ID
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                error: invalid monitor id
+        "401":
+          description: Malformed or expired Bearer JWT
+        "404":
+          description: Monitor not found

@@ -18,23 +18,26 @@ Distributed HTTP availability and latency monitoring service written in **Go**, 
 
 ```mermaid
 flowchart LR
-    Client["Client / Cloudflare Tunnel"] -->|HTTPS / REST| API["cmd/api (net/http)"]
-    API -->|Read & write| PG[("PostgreSQL 16")]
+    Client["Client / Cloudflare Tunnel"] -->|HTTPS / REST + Bearer JWT| API["cmd/api (net/http + Scalar)"]
+    API -->|Register / Login / Rate Limit| Auth["internal/auth (bcrypt + HS256 JWT)"]
+    API -->|Users & scoped monitors| PG[("PostgreSQL 16 (users, monitors, checks)")]
     API -->|Publish monitors:events| Redis[("Redis 7 Pub/Sub")]
     Redis -->|Wake up worker| Worker["cmd/worker (errgroup pool)"]
-    PG -->|Due monitors| Worker
-    Worker -->|Store checks| PG
+    PG -->|Due monitors + owner email| Worker
+    Worker -->|Store checks & prune 30d| PG
     Worker -->|HTTP GET via NewSafeHTTPClient| Targets["External Endpoints"]
-    Worker -->|Publish alerts:uptime / Webhook / Resend| Alerts["UP / DOWN Alerts"]
+    Worker -->|Publish alerts:uptime / Webhook| Alerts["Redis & Webhooks"]
+    Worker -->|Resend API -> owner email| Email["Per-User Email Alerts"]
 ```
 
 ### Key Technical Decisions
+* **Multi-user ownership & JWT auth:** Users register with email/password (`bcrypt`), receive a 24h HS256 JWT, and manage up to 5 private monitors whose Resend alerts are sent exclusively to their registered email (while public demo monitors remain visible without login).
 * **Bounded concurrency:** `cmd/worker` uses `errgroup.Group` with `SetLimit(concurrency)` and per-check `context.WithTimeout` to prevent goroutine leaks and network saturation.
-* **State-change alerting:** On `UP` ↔ `DOWN` transitions, `cmd/worker` publishes events to Redis (`alerts:uptime`) and optionally dispatches webhook payloads and **Resend** email alerts (`RESEND_API_KEY` + `ALERT_EMAIL_TO`).
+* **State-change alerting:** On `UP` ↔ `DOWN` transitions, `cmd/worker` publishes events to Redis (`alerts:uptime`), dispatches optional webhooks, and sends **Resend** email alerts directly to the monitor owner's registered email (falling back to `ALERT_EMAIL_TO` for public monitors).
 * **SSRF protection:** `internal/ssrf` validates URL schemes/hosts on creation and blocks private, loopback, link-local, and `.internal` IPs **after DNS resolution** (`NewSafeHTTPClient`) before opening a TCP socket.
 * **Explicit SQL without ORMs:** `internal/db` uses `pgx/v5` with an explicitly configured connection pool, embedded migrations (`//go:embed`), and `LATERAL JOIN` queries to compute 24-hour uptime percentages.
 * **Automatic 30-day retention:** `cmd/worker` prunes check history older than 30 days on startup and every 24 hours (`PruneOldChecks`) to keep PostgreSQL storage bounded.
-* **Production hygiene:** OS-signal graceful shutdown, HTTP security headers, constant-time `API_KEY` comparison, and structured JSON logging via `slog`.
+* **Production hygiene:** OS-signal graceful shutdown, HTTP security headers, per-IP rate limiting on auth routes, and structured JSON logging via `slog`.
 
 ---
 
@@ -43,10 +46,11 @@ flowchart LR
 ```text
 uptime-monitor/
 ├── cmd/
-│   ├── api/            # REST API, security headers, and request logging
-│   └── worker/         # Concurrent health-check worker and alert publisher
+│   ├── api/            # REST API, Scalar/OpenAPI docs, security headers, and logging
+│   └── worker/         # Concurrent health-check worker, retention, and alerts
 ├── internal/
-│   ├── db/             # pgx/v5 pool, SQL queries, and state-change tracking
+│   ├── auth/           # bcrypt password hashing, HS256 JWT, and IP rate limiter
+│   ├── db/             # pgx/v5 pool, scoped queries, and state-change tracking
 │   └── ssrf/           # URL validation and DNS-safe HTTP DialContext
 ├── migrations/         # Embedded SQL schema
 ├── .github/workflows/  # CI running go vet and go test -race
@@ -60,7 +64,7 @@ uptime-monitor/
 
 ```bash
 cp .env.example .env
-# Set a strong API_KEY in .env
+# Set a 32+ char JWT_SECRET in .env
 docker compose up -d --build
 ```
 
@@ -73,16 +77,26 @@ The API will listen locally on `http://127.0.0.1:8090`.
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | Public | Service health and PostgreSQL ping |
-| `GET` | `/api/v1/monitors` | Public | List monitors with latest status, latency, and 24h uptime `%` |
-| `POST` | `/api/v1/monitors` | Bearer `API_KEY` | Register a new monitor (minimum interval `15s`) |
-| `GET` | `/api/v1/monitors/{id}/checks` | Public | Recent check history (`?limit=50`, max `100`) |
+| `POST` | `/api/v1/auth/register` | Public (rate-limited) | Register user and return 24h JWT |
+| `POST` | `/api/v1/auth/login` | Public (rate-limited) | Authenticate and return 24h JWT |
+| `GET` | `/api/v1/monitors` | Optional Bearer JWT | Public demo monitors without token; user's own monitors with JWT |
+| `POST` | `/api/v1/monitors` | Bearer JWT | Register a private monitor (max 5/user, min interval `60s`) |
+| `DELETE` | `/api/v1/monitors/{id}` | Bearer JWT | Delete a monitor owned by the authenticated user |
+| `GET` | `/api/v1/monitors/{id}/checks` | Optional Bearer JWT | Recent check history for public or owned monitors (`?limit=50`) |
 
 ### Usage Examples
+
+**Register & get a JWT:**
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"dev@example.com","password":"strong-password-123"}' | jq -r .token)
+```
 
 **Create a monitor:**
 ```bash
 curl -X POST http://127.0.0.1:8090/api/v1/monitors \
-  -H "Authorization: Bearer $API_KEY" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name":"My Site","url":"https://example.com","interval_seconds":60,"timeout_ms":5000}'
 ```

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"sort"
 	"time"
 
 	"github.com/denogean/uptime-monitor/migrations"
@@ -11,8 +13,25 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const MaxMonitorsPerUser = 5
+
+var (
+	ErrNotFound            = errors.New("not found")
+	ErrMonitorLimitReached = errors.New("monitor limit reached")
+)
+
+type User struct {
+	ID           int64     `json:"id"`
+	Email        string    `json:"email"`
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 type Monitor struct {
 	ID              int64     `json:"id"`
+	UserID          *int64    `json:"user_id,omitempty"`
+	IsPublic        bool      `json:"is_public"`
+	OwnerEmail      string    `json:"-"`
 	Name            string    `json:"name"`
 	URL             string    `json:"url"`
 	IntervalSeconds int       `json:"interval_seconds"`
@@ -61,20 +80,59 @@ func Connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 }
 
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	sqlBytes, err := migrations.Files.ReadFile("001_init.sql")
+	names, err := fs.Glob(migrations.Files, "*.sql")
 	if err != nil {
-		return fmt.Errorf("read migration: %w", err)
+		return fmt.Errorf("list migrations: %w", err)
 	}
-	if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
-		return fmt.Errorf("apply migration: %w", err)
+	sort.Strings(names)
+
+	for _, name := range names {
+		sqlBytes, err := migrations.Files.ReadFile(name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+		if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
+			return fmt.Errorf("apply migration %s: %w", name, err)
+		}
 	}
 	return nil
 }
 
-func ListMonitors(ctx context.Context, pool *pgxpool.Pool) ([]MonitorSummary, error) {
+func CreateUser(ctx context.Context, pool *pgxpool.Pool, email, passwordHash string) (User, error) {
 	const q = `
+INSERT INTO users (email, password_hash)
+VALUES ($1, $2)
+RETURNING id, email, password_hash, created_at`
+
+	var u User
+	err := pool.QueryRow(ctx, q, email, passwordHash).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
+	if err != nil {
+		return User{}, fmt.Errorf("create user: %w", err)
+	}
+	return u, nil
+}
+
+func GetUserByEmail(ctx context.Context, pool *pgxpool.Pool, email string) (User, error) {
+	const q = `
+SELECT id, email, password_hash, created_at
+FROM users
+WHERE email = $1`
+
+	var u User
+	err := pool.QueryRow(ctx, q, email).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrNotFound
+		}
+		return User{}, fmt.Errorf("get user: %w", err)
+	}
+	return u, nil
+}
+
+func ListMonitors(ctx context.Context, pool *pgxpool.Pool, userID *int64) ([]MonitorSummary, error) {
+	const base = `
 SELECT
-	m.id, m.name, m.url, m.interval_seconds, m.timeout_ms, m.is_active, m.created_at,
+	m.id, m.user_id, m.is_public, m.name, m.url, m.interval_seconds, m.timeout_ms, m.is_active, m.created_at,
 	lc.is_up, lc.latency_ms, lc.checked_at,
 	COALESCE(stats.uptime_pct, 100.0) AS uptime_24h_pct
 FROM monitors m
@@ -89,10 +147,17 @@ LEFT JOIN LATERAL (
 	SELECT ROUND(100.0 * AVG(CASE WHEN is_up THEN 1.0 ELSE 0.0 END), 2) AS uptime_pct
 	FROM checks
 	WHERE monitor_id = m.id AND checked_at >= NOW() - INTERVAL '24 hours'
-) stats ON TRUE
-ORDER BY m.id ASC`
+) stats ON TRUE`
 
-	rows, err := pool.Query(ctx, q)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if userID == nil {
+		rows, err = pool.Query(ctx, base+` WHERE m.is_public = TRUE ORDER BY m.id ASC`)
+	} else {
+		rows, err = pool.Query(ctx, base+` WHERE m.user_id = $1 ORDER BY m.id ASC`, *userID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +167,7 @@ ORDER BY m.id ASC`
 	for rows.Next() {
 		var s MonitorSummary
 		if err := rows.Scan(
-			&s.ID, &s.Name, &s.URL, &s.IntervalSeconds, &s.TimeoutMS, &s.IsActive, &s.CreatedAt,
+			&s.ID, &s.UserID, &s.IsPublic, &s.Name, &s.URL, &s.IntervalSeconds, &s.TimeoutMS, &s.IsActive, &s.CreatedAt,
 			&s.LastStatus, &s.LastLatencyMS, &s.LastCheckedAt, &s.Uptime24hPct,
 		); err != nil {
 			return nil, err
@@ -112,20 +177,66 @@ ORDER BY m.id ASC`
 	return out, rows.Err()
 }
 
-func CreateMonitor(ctx context.Context, pool *pgxpool.Pool, name, targetURL string, intervalSec, timeoutMS int) (Monitor, error) {
+func CreateMonitor(ctx context.Context, pool *pgxpool.Pool, userID int64, name, targetURL string, intervalSec, timeoutMS int) (Monitor, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return Monitor{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM monitors WHERE user_id = $1`, userID).Scan(&count); err != nil {
+		return Monitor{}, fmt.Errorf("count user monitors: %w", err)
+	}
+	if count >= MaxMonitorsPerUser {
+		return Monitor{}, ErrMonitorLimitReached
+	}
+
 	const q = `
-INSERT INTO monitors (name, url, interval_seconds, timeout_ms)
-VALUES ($1, $2, $3, $4)
-RETURNING id, name, url, interval_seconds, timeout_ms, is_active, created_at`
+INSERT INTO monitors (user_id, is_public, name, url, interval_seconds, timeout_ms)
+VALUES ($1, FALSE, $2, $3, $4, $5)
+RETURNING id, user_id, is_public, name, url, interval_seconds, timeout_ms, is_active, created_at`
 
 	var m Monitor
-	err := pool.QueryRow(ctx, q, name, targetURL, intervalSec, timeoutMS).Scan(
-		&m.ID, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutMS, &m.IsActive, &m.CreatedAt,
+	err = tx.QueryRow(ctx, q, userID, name, targetURL, intervalSec, timeoutMS).Scan(
+		&m.ID, &m.UserID, &m.IsPublic, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutMS, &m.IsActive, &m.CreatedAt,
 	)
-	return m, err
+	if err != nil {
+		return Monitor{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Monitor{}, fmt.Errorf("commit tx: %w", err)
+	}
+	return m, nil
 }
 
-func ListChecks(ctx context.Context, pool *pgxpool.Pool, monitorID int64, limit int) ([]Check, error) {
+func DeleteMonitor(ctx context.Context, pool *pgxpool.Pool, monitorID, userID int64) error {
+	tag, err := pool.Exec(ctx, `DELETE FROM monitors WHERE id = $1 AND user_id = $2`, monitorID, userID)
+	if err != nil {
+		return fmt.Errorf("delete monitor: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func ListChecks(ctx context.Context, pool *pgxpool.Pool, monitorID int64, userID *int64, limit int) ([]Check, error) {
+	var (
+		ownerID  *int64
+		isPublic bool
+	)
+	err := pool.QueryRow(ctx, `SELECT user_id, is_public FROM monitors WHERE id = $1`, monitorID).Scan(&ownerID, &isPublic)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("check monitor access: %w", err)
+	}
+	if !isPublic && (userID == nil || ownerID == nil || *ownerID != *userID) {
+		return nil, ErrNotFound
+	}
+
 	const q = `
 SELECT id, monitor_id, status_code, latency_ms, is_up, error_message, checked_at
 FROM checks
@@ -152,8 +263,9 @@ LIMIT $2`
 
 func DueMonitors(ctx context.Context, pool *pgxpool.Pool) ([]Monitor, error) {
 	const q = `
-SELECT m.id, m.name, m.url, m.interval_seconds, m.timeout_ms, m.is_active, m.created_at
+SELECT m.id, m.user_id, m.is_public, COALESCE(u.email, ''), m.name, m.url, m.interval_seconds, m.timeout_ms, m.is_active, m.created_at
 FROM monitors m
+LEFT JOIN users u ON u.id = m.user_id
 LEFT JOIN LATERAL (
 	SELECT checked_at
 	FROM checks
@@ -174,7 +286,7 @@ ORDER BY m.id ASC`
 	var out []Monitor
 	for rows.Next() {
 		var m Monitor
-		if err := rows.Scan(&m.ID, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutMS, &m.IsActive, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.IsPublic, &m.OwnerEmail, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutMS, &m.IsActive, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
