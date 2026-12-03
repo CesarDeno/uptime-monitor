@@ -1,5 +1,6 @@
 # Uptime Monitor
 
+[![CI](https://github.com/CesarDeno/uptime-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/CesarDeno/uptime-monitor/actions/workflows/ci.yml)
 ![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?style=flat&logo=go&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat&logo=postgresql&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat&logo=redis&logoColor=white)
