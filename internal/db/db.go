@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,7 +40,16 @@ type Check struct {
 }
 
 func Connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse db config: %w", err)
+	}
+	cfg.MaxConns = 10
+	cfg.MinConns = 2
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
@@ -180,11 +190,11 @@ func RecordCheck(ctx context.Context, pool *pgxpool.Pool, c Check) (stateChanged
 	`, c.MonitorID).Scan(&prevUp)
 
 	hasPrev := true
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		hasPrev = false
 		err = nil
 	} else if err != nil {
-		return false, err
+		return false, fmt.Errorf("query previous check: %w", err)
 	}
 
 	_, err = pool.Exec(ctx, `
@@ -192,7 +202,7 @@ func RecordCheck(ctx context.Context, pool *pgxpool.Pool, c Check) (stateChanged
 		VALUES ($1, $2, $3, $4, $5)
 	`, c.MonitorID, c.StatusCode, c.LatencyMS, c.IsUp, c.ErrorMessage)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("insert check: %w", err)
 	}
 
 	return hasPrev && prevUp != c.IsUp, nil

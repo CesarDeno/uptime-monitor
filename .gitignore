@@ -1,6 +1,30 @@
+# Environment & secrets
 .env
+.env.*
+!.env.example
+
+# Go binaries, test artifacts & coverage
 bin/
+dist/
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
 *.test
 *.out
-.agents
+coverage.txt
+coverage.html
+go.work
+go.work.sum
+
+# Local agent skills & tooling
+.agents/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+tmp/
+*.log
